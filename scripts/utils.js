@@ -2385,6 +2385,11 @@ button[data-kefin-custom-menu-more] .MuiSvgIcon-root {
             if (!configToSave) {
                 throw new Error('No config provided and window.KefinTweaksConfig is not available');
             }
+
+            if (!(await isCurrentUserAdmin())) {
+                LOG('Skipping JS Injector config save: current user is not an administrator');
+                return false;
+            }
             
             const pluginId = await resolvePluginId(JS_INJECTOR_ALIASES);
             if (!pluginId) {

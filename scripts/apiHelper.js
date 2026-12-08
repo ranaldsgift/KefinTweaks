@@ -1330,6 +1330,10 @@
                 return [];
             }
 
+            if (!(await isAdmin())) {
+                return [];
+            }
+
             const server = ApiClient._serverAddress;
 
             const response = await fetch(`${server}/Plugins`, {
