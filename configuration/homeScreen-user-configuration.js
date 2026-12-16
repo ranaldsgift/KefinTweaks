@@ -744,6 +744,29 @@
         return migrateLegacyKefinHomeScreen(customPrefs);
     }
 
+    function hasStoredKefinHomeScreenPreferences(customPrefs) {
+        if (!customPrefs) return false;
+        if (customPrefs.kefinHomeScreen !== undefined) return true;
+
+        const parsed = typeof window.userHelper?.parseKefinTweaks === 'function'
+            ? window.userHelper.parseKefinTweaks(customPrefs)
+            : (() => {
+                const raw = customPrefs.kefinTweaks;
+                if (!raw) return null;
+                try {
+                    return typeof raw === 'string' ? JSON.parse(raw) : raw;
+                } catch (e) {
+                    WARN('Failed to check stored kefinTweaks homeScreen:', e);
+                    return null;
+                }
+            })();
+
+        return !!parsed && (
+            Object.prototype.hasOwnProperty.call(parsed, 'homeScreen')
+            || Array.isArray(parsed.sections)
+        );
+    }
+
     function parseAndSanitizeKefinTweaksHomeScreen(customPrefs) {
         return sanitizeHomeScreenSections(parseKefinTweaksHomeScreenRaw(customPrefs));
     }
@@ -1348,6 +1371,7 @@
             customPrefs = displayPrefs?.CustomPrefs || {};
         }
 
+        const hasStoredHomeScreenPreferences = hasStoredKefinHomeScreenPreferences(customPrefs);
         const sanitizeResult = parseAndSanitizeKefinTweaksHomeScreen(customPrefs);
         const homeScreen = sanitizeResult.homeScreen;
 
@@ -1371,7 +1395,9 @@
         sections = applyUserSectionOverrides(sections, homeScreen, { serverSectionsById });
 
         // Inbound: enable Kefin sections from native homesectionN (enable-only; skip if any match already on)
-        const inboundSync = syncKefinEnabledFromNativeHomeSections(homeScreen, customPrefs, sections);
+        const inboundSync = hasStoredHomeScreenPreferences
+            ? syncKefinEnabledFromNativeHomeSections(homeScreen, customPrefs, sections)
+            : { changed: false, enabledIds: [] };
         if (inboundSync.changed) {
             sections = applyUserSectionOverrides(
                 deduplicateHomeScreenSections([...serverSections, ...pinnedSections]),
@@ -1398,15 +1424,30 @@
         sections = deduplicateHomeScreenSections(sections);
 
         const jellyfinSync = syncNativeHomeSectionsFromKefin(sections, customPrefs, homeScreen, { syncUi: true });
-        if (jellyfinSync.changed && displayPrefs && !sanitizePersistInFlight) {
+        if (!hasStoredHomeScreenPreferences && displayPrefs) {
+            if (!displayPrefs.CustomPrefs) displayPrefs.CustomPrefs = customPrefs;
+            const kefin = typeof window.userHelper?.parseKefinTweaks === 'function'
+                ? window.userHelper.parseKefinTweaks(displayPrefs)
+                : {};
+            kefin.homeScreen = homeScreen;
+            displayPrefs.CustomPrefs.kefinTweaks = JSON.stringify(kefin);
+            displayPrefs.CustomPrefs.kefinHomeScreen = JSON.stringify(homeScreenToLegacyArray(homeScreen));
+        }
+
+        if ((jellyfinSync.changed || !hasStoredHomeScreenPreferences) && displayPrefs && !sanitizePersistInFlight) {
             sanitizePersistInFlight = true;
             try {
                 if (!displayPrefs.CustomPrefs) displayPrefs.CustomPrefs = customPrefs;
                 const ok = await saveEditorDisplayPreferences(displayPrefs);
                 if (ok) {
-                    LOG('Persisted Jellyfin homesectionN from Kefin homeScreen');
+                    if (!hasStoredHomeScreenPreferences) {
+                        LOG('Initialized user homeScreen preferences from server defaults');
+                    }
+                    if (jellyfinSync.changed) {
+                        LOG('Persisted Jellyfin homesectionN from Kefin homeScreen');
+                    }
                 } else {
-                    WARN('Failed to persist Jellyfin homesectionN sync');
+                    WARN('Failed to persist homeScreen preferences and Jellyfin homesectionN sync');
                 }
             } finally {
                 sanitizePersistInFlight = false;
