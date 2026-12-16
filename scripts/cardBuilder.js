@@ -8622,7 +8622,8 @@
         function getScrollCards() {
             const itemsContainer = scroller.querySelector('.itemsContainer');
             if (!itemsContainer) return [];
-            return Array.from(itemsContainer.querySelectorAll(':scope > .card:not(.skeleton-card)'));
+            return Array.from(itemsContainer.querySelectorAll(':scope > .card:not(.skeleton-card)'))
+                .filter(card => card.offsetWidth > 0);
         }
 
         function getCardScrollLeft(card) {
