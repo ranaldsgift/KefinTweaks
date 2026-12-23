@@ -163,6 +163,7 @@ function addSeasonalOverlay() {
         sCtx.font = `${SPRITE_BASE_SIZE * 0.85}px sans-serif`;
         sCtx.textAlign = 'center';
         sCtx.textBaseline = 'middle';
+        sCtx.fillStyle = '#ffffff';
         sCtx.fillText(glyph, SPRITE_BASE_SIZE / 2, SPRITE_BASE_SIZE / 2);
         return sprite;
     };
