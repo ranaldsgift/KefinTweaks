@@ -2659,7 +2659,9 @@
 
         // Version label + Update Available badge (force-opens update toast even if dismissed)
         const updateBadge = modalInstance.dialogContent.querySelector('#kefinTweaksUpdateAvailableBadge');
-        if (updateBadge) {
+        if (updateBadge && window.KefinTweaksInstaller?.wireUpdateAvailableBadge) {
+            window.KefinTweaksInstaller.wireUpdateAvailableBadge(updateBadge);
+        } else if (updateBadge) {
             updateBadge.addEventListener('click', async () => {
                 const promptFn = window.KefinTweaksInstaller?.showUpdateAvailablePrompt
                     || window.showKefinTweaksUpdateAvailablePrompt;

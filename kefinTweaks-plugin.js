@@ -727,10 +727,18 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
         }
     }
 
+    function checkResource(url, options) {
+        const signal = globalThis.AbortSignal?.timeout?.(15000);
+        return fetch(url, { ...options, signal, referrerPolicy: 'no-referrer' });
+    }
+
     async function fetchGithubJson(url) {
-        const response = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+        const response = await checkResource(url, { credentials: 'omit' });
         return response.ok ? response.json() : null;
     }
+
+    const revisionPattern = /^[0-9a-f]{40}$/i;
+    const releasePattern = /^v?\d+(?:\.\d+){1,3}$/i;
 
     // This label is informational only. Always re-read the marker before comparing.
     let checkedCustomSource = null;
@@ -750,14 +758,77 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
         // Read the asset root, not the installer URL: they can be hosted separately.
         const base = new URL(normalizeKefinRootUrl(root), document.baseURI);
         if (!['http:', 'https:'].includes(base.protocol)) return null;
-        const response = await fetch(new URL('kefinTweaks-revision.txt', base), {
-            cache: 'no-cache',
-            referrerPolicy: 'no-referrer'
+        const response = await checkResource(new URL('kefinTweaks-revision.txt', base), {
+            cache: 'no-cache', redirect: 'error'
         });
         if (!response.ok) return null;
         const sha = (await response.text()).trim();
         // Reject placeholders, login pages and SPA fallbacks. Never forward the root URL.
-        return /^[a-f0-9]{40}$/i.test(sha) ? sha.toLowerCase() : null;
+        return revisionPattern.test(sha) ? sha.toLowerCase() : null;
+    }
+
+    async function sha256(bytes) {
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    // Read only static runtime assets below the configured root. An archive can
+    // contain arbitrary paths, so validate the entire list before fetching any.
+    async function verifyInstalledFiles(root, revision, release, identical) {
+        const base = new URL(normalizeKefinRootUrl(root), document.baseURI);
+        const options = { cache: 'no-cache', redirect: 'error' };
+        const response = await checkResource(new URL('kefinTweaks-manifest.json', base), options);
+        if (!response.ok || !globalThis.crypto?.subtle) return null;
+        const bytes = await response.arrayBuffer();
+        if (bytes.byteLength > 256 * 1024) return null;
+        const manifest = JSON.parse(new TextDecoder().decode(bytes));
+        if (manifest?.schema !== 1 || manifest.revision !== revision || !manifest.files?.['injector.js']
+            || !manifest.files['kefinTweaks-plugin.js']) return null;
+
+        // For older installations use the installed release's digest, never the latest one's.
+        let reference = identical ? release : null;
+        if (manifest.tag && (typeof manifest.tag !== 'string' || !releasePattern.test(manifest.tag))) return null;
+        if (manifest.tag && !identical) {
+            reference = await fetchGithubJson(`${GITHUB_API_RELEASES}/tags/${encodeURIComponent(manifest.tag)}`);
+            if (!reference || reference.tag_name !== manifest.tag) return null;
+        }
+        const asset = reference?.assets?.find(a => a.name === 'kefinTweaks-manifest.json');
+        if (asset && asset.digest !== 'sha256:' + (await sha256(bytes))) return null;
+
+        const entries = Object.entries(manifest.files);
+        const runtimeFile = /^(?:(?:configuration|helpers|pages|scripts|skins)\/(?:[\w-][\w.-]*\/)*)?[\w-][\w.-]*\.(?:js|css|html)$/;
+        if (entries.length > 1024 || entries.some(([name, hash]) =>
+            !runtimeFile.test(name) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash))) return null;
+
+        const changed = [];
+        const count = entries.length;
+        let failed = false;
+        async function worker() {
+            while (!failed && entries.length) {
+                const [name, expected] = entries.pop();
+                try {
+                    const file = await checkResource(new URL(name, base), options);
+                    if (file.status === 404 || file.status === 410) changed.push(name);
+                    else if (!file.ok) failed = true;
+                    else if (await sha256(await file.arrayBuffer()) !== expected) changed.push(name);
+                } catch (_) {
+                    failed = true;
+                }
+            }
+        }
+        await Promise.all(Array.from({ length: 4 }, worker));
+        if (failed) return null;
+        return { changed: changed.sort(), count, published: !!asset };
+    }
+
+    async function compareRevisions(installed, target) {
+        const refs = `${encodeURIComponent(installed)}...${encodeURIComponent(target)}`;
+        const result = await fetchGithubJson(`https://api.github.com/repos/${GITHUB_REPO}/compare/${refs}?per_page=1`);
+        if (!['ahead', 'behind', 'identical', 'diverged'].includes(result?.status)) return null;
+        if (revisionPattern.test(installed) && result.base_commit?.sha !== installed) return null;
+        if (result.status === 'diverged' && !(result.ahead_by > 0 && result.behind_by > 0
+            && revisionPattern.test(result.merge_base_commit?.sha))) return null;
+        return result;
     }
 
     function buildConcreteLatestRoot(latestTag) {
@@ -914,9 +985,9 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
         return { dismiss, element: toastElement };
     }
 
-    async function showPinnedVersionUpdateToast(config, latestTag) {
+    async function showPinnedVersionUpdateToast(config, latestTag, modified = false) {
         const tag = normalizeReleaseTag(latestTag);
-        const githubInstall = isGithubJsdelivrKefinRoot(config?.kefinTweaksRoot);
+        const githubInstall = !modified && isGithubJsdelivrKefinRoot(config?.kefinTweaksRoot);
 
         const dismissAndSave = async () => {
             normalizeUpdateState(config);
@@ -943,7 +1014,7 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
             },
             buttons: [
                 {
-                    label: 'Update',
+                    label: githubInstall ? 'Update' : 'Review release',
                     onClick: async () => {
                         try {
                             normalizeUpdateState(config);
@@ -987,7 +1058,7 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
 
     async function checkPinnedVersionUpdate(config) {
         const cfg = config || window.KefinTweaksConfig;
-        const { available, latestTag } = await isUpdateAvailable(cfg);
+        const { available, latestTag, modified } = await isUpdateAvailable(cfg, { verifyFiles: false });
         // A previously undismissed notification is not proof that an update is still due.
         if (!available) return;
 
@@ -998,7 +1069,7 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
             await persistConfigFromUpdateCheck(cfg);
         }
         if (!state.dismissed) {
-            await showPinnedVersionUpdateToast(cfg, latestTag);
+            await showPinnedVersionUpdateToast(cfg, latestTag, modified);
         }
     }
 
@@ -1039,36 +1110,51 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
         return 'Custom';
     }
 
-    /**
-     * Whether GitHub Latest is newer than the current pin (ignores dismiss state).
-     * @returns {Promise<{ available: boolean, latestTag: string }>}
-     */
-    async function isUpdateAvailable(config) {
+    // Keep the startup notification lightweight. Settings also checks the deployed bytes.
+    // `available` is independent of local edits, so a fork can show both indicators.
+    async function isUpdateAvailable(config, { verifyFiles = true } = {}) {
         const cfg = config || window.KefinTweaksConfig;
         const root = cfg?.kefinTweaksRoot;
-        const unknown = { available: false, latestTag: '' };
+        const unknown = { available: false, latestTag: '', status: 'Unable to verify' };
         if (!root || isSymbolicLatestRoot(root)) return unknown;
         if (checkedCustomSource?.root === root) checkedCustomSource = null;
+        const custom = !isGithubJsdelivrKefinRoot(root);
 
         try {
             const installed = await installedRevision(cfg);
             if (!installed) return unknown;
             const release = await fetchGithubJson(`${GITHUB_API_RELEASES}/latest`);
-            if (!/^v?\d+(?:\.\d+){1,3}$/i.test(release?.tag_name || '')) return unknown;
+            if (typeof release?.tag_name !== 'string' || !releasePattern.test(release.tag_name)) return unknown;
             const latestTag = normalizeReleaseTag(release.tag_name);
-            if (installed === latestTag) return { available: false, latestTag };
+            const comparison = installed === latestTag
+                ? { status: 'identical' } : await compareRevisions(installed, release.tag_name);
+            if (!comparison) return unknown;
 
-            // Compare BASE (installed) to HEAD (release). A different build may be
-            // newer, identical under another ref, or on a divergent branch.
-            const refs = `${encodeURIComponent(installed)}...${encodeURIComponent(release.tag_name)}`;
-            const comparison = await fetchGithubJson(`https://api.github.com/repos/${GITHUB_REPO}/compare/${refs}?per_page=1`);
-            if (!['ahead', 'behind', 'identical'].includes(comparison?.status)) return unknown;
-            if (/^[a-f0-9]{40}$/.test(installed) && comparison.base_commit?.sha !== installed) return unknown;
-            if (!isGithubJsdelivrKefinRoot(root)) {
-                const label = comparison.status === 'identical' ? latestTag : installed.slice(0, 7);
+            // With installed as BASE, a diverged HEAD has upstream changes as
+            // well as local ones. Never hide one fact behind the other.
+            const identical = comparison.status === 'identical';
+            const available = comparison.status === 'ahead' || comparison.status === 'diverged';
+            let modified = comparison.status === 'diverged';
+            let verification;
+            if (custom) {
+                const label = identical ? latestTag : installed.slice(0, 7);
                 checkedCustomSource = { root, label: `Custom (${label})` };
+                // On login, only pay for a full scan if we would actually show a prompt.
+                const dismissed = cfg.updateState?.dismissed && normalizeReleaseTag(cfg.updateState.latestVersion) === latestTag;
+                if (verifyFiles || (available && !dismissed)) {
+                    verification = await verifyInstalledFiles(root, installed, release, identical);
+                    if (!verification) return unknown;
+                    modified ||= verification.changed.length > 0;
+                    if (!modified && comparison.status === 'behind') {
+                        // A clean development checkout can contain the latest release too.
+                        const main = await compareRevisions(installed, 'main');
+                        if (!main) return unknown;
+                        modified = main.status === 'behind' || main.status === 'diverged';
+                    }
+                }
             }
-            return { available: comparison.status === 'ahead', latestTag };
+            const status = modified ? 'Locally modified' : available ? 'Update available' : 'Up to date';
+            return { available, latestTag, status, modified, verification };
         } catch (error) {
             console.warn('[KefinTweaks Installer] Could not verify update availability:', error);
             return unknown;
@@ -1078,8 +1164,8 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
     // Ignore dismissal for a manual click, but recheck a potentially stale badge.
     async function showUpdateAvailablePrompt(config) {
         const cfg = config || window.KefinTweaksConfig;
-        const { available, latestTag } = await isUpdateAvailable(cfg);
-        if (available) await showPinnedVersionUpdateToast(cfg, latestTag);
+        const result = await isUpdateAvailable(cfg);
+        if (result.available) await showPinnedVersionUpdateToast(cfg, result.latestTag, result.modified);
     }
 
     function isKefinInjectorAttachedOnPage() {
@@ -2273,6 +2359,7 @@ window.KefinTweaksConfig = ${JSON.stringify(config, null, 2)};`;
     window.KefinTweaksInstaller = window.KefinTweaksInstaller || {};
     window.KefinTweaksInstaller.getInstalledVersionLabel = getInstalledVersionLabel;
     window.KefinTweaksInstaller.isUpdateAvailable = isUpdateAvailable;
+    window.KefinTweaksInstaller.wireUpdateAvailableBadge = wireUpdateAvailableBadge;
     window.KefinTweaksInstaller.showUpdateAvailablePrompt = showUpdateAvailablePrompt;
     // Also expose flat helpers for simple call sites
     window.getKefinTweaksInstalledVersionLabel = getInstalledVersionLabel;
@@ -2850,17 +2937,30 @@ main.MuiBox-root .customPage.libraryPage:not(.noSecondaryNavPage)[data-kefin-cus
             }
         });
 
-        (async () => {
-            try {
-                const result = await isUpdateAvailable(window.KefinTweaksConfig);
-                if (!result?.available || !updateBadge.isConnected) return;
-                if (result.latestTag) updateBadge.dataset.latestTag = result.latestTag;
+        const label = updateBadge.parentElement?.querySelector('#kefinTweaksInstalledVersion');
+        const cfg = window.KefinTweaksConfig;
+        if (!cfg?.kefinTweaksRoot || isSymbolicLatestRoot(cfg.kefinTweaksRoot)) return;
+        const root = cfg.kefinTweaksRoot;
+        if (label) label.textContent = getInstalledVersionLabel(cfg) + ' · Checking…';
+        return isUpdateAvailable(cfg).then(result => {
+            if (!updateBadge.isConnected || window.KefinTweaksConfig?.kefinTweaksRoot !== root) return;
+            if (label) {
+                const suffix = result.status === 'Update available' ? '' : ' · ' + result.status;
+                label.textContent = getInstalledVersionLabel(cfg) + suffix;
+                const files = result.verification;
+                if (files) {
+                    const source = files.published ? 'GitHub release manifest' : 'Local reference manifest';
+                    label.title = `${source}: ${files.count} files checked`;
+                    if (files.changed.length) label.title += '\nChanged or missing: ' + files.changed.join(', ');
+                }
+            }
+            if (result.available) {
+                updateBadge.dataset.latestTag = result.latestTag;
+                updateBadge.textContent = 'Update available';
                 updateBadge.hidden = false;
                 updateBadge.classList.add('is-visible');
-            } catch (error) {
-                console.warn('[KefinTweaks Installer] Update availability check failed:', error);
             }
-        })();
+        });
     }
 
     /**

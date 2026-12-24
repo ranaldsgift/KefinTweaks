@@ -122,13 +122,28 @@ If you are hosting the script yourself, replace the `https://cdn.jsdelivr.net/gh
 
 ### Update checks for self-hosted files
 
-Serve `kefinTweaks-revision.txt` alongside `injector.js` at your configured asset root. It should contain the full Git commit ID of the files you deployed. A local `git archive` of a commit or tag fills in this file automatically. For a deployment from a checkout, write the revision to the deployed directory each time you copy the assets.
+Use the **KefinTweaks-self-hosted.zip** asset on releases that provide it. Extract its `KefinTweaks/` directory to your asset root. Keep `kefinTweaks-revision.txt` and `kefinTweaks-manifest.json` beside `injector.js`. The bundle includes both files, so no manual version edits are needed.
+
+For a Git deployment, include the following step when copying the runtime files. Run it from the checkout using Node.js 22 or later.
 
 ```sh
-git rev-parse HEAD > /path/to/deployed/KefinTweaks/kefinTweaks-revision.txt
+node tools/release-manifest.cjs /path/to/deployed/KefinTweaks
 ```
 
-The installer compares this revision with the latest release on GitHub. Only a release ahead of the installed revision triggers an update. If the file is missing, still contains the archive placeholder or cannot be read, the check skips the notification. Cross-origin hosts must allow the browser to read the file. Only publish a revision you are willing to share with GitHub.
+The command reads the commit ID and hashes the committed JavaScript, CSS and HTML files. It ignores uncommitted edits when building the reference. To prepare checksums for an older release from a checkout containing that tag, pass the tag as a second argument. Running the same command from an extracted self-hosted bundle copies its embedded reference without rehashing the extracted files.
+
+GitHub's generic **Source code** archives can include the Git revision through `export-subst` but do not include generated release assets. Copy the matching release's manifest alongside the marker or use the self-hosted bundle. Keep both files in sync with each deployment.
+
+When an admin opens settings, the browser compares the installed revision to GitHub Latest and checks the listed files with SHA-256. A matching release asset digest also verifies the manifest when published. For older releases and development checkouts the reference comes from the local Git tree. This detects differences from the supplied baseline, not tampering with the checker or a locally supplied baseline. Extra files such as custom themes, images and user settings are outside the manifest.
+
+- **Up to date** means the installed revision includes the release and the checked assets match.
+- **Update available** means the upstream release contains newer commits.
+- **Locally modified** identifies changed or missing files, or work on a fork. An update badge can appear alongside this status. Review the release and preserve your edits when upgrading.
+- **Unable to verify** means required metadata, network access or the browser's Web Crypto API is unavailable. Use HTTPS or localhost and allow CORS reads for assets hosted on a different origin.
+
+Hover over the version label for the file count and any changed paths. The startup notification skips the full file scan unless it would offer an update. Only the revision and public refs go to GitHub, never the installation URL or Jellyfin credentials. Self-hosted updates open release notes and keep the configured source.
+
+The release workflow builds and tests the bundle on release publication. A manual run creates a downloadable test artifact without publishing anything to a release.
 
 ## Configuration
 
