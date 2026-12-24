@@ -1,58 +1,96 @@
-const test = require('node:test');
+// Run with node --test tests/release-manifest.test.cjs
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { prepare, createManifest } = require('../tools/release-manifest.cjs');
+const test = require('node:test');
+const { createManifest, prepare } = require('../tools/release-manifest.cjs');
 
-function fixture(t) {
+const marker = 'kefinTweaks-revision.txt';
+const manifest = 'kefinTweaks-manifest.json';
+const tag = 'v1.2.3';
+
+function checkout(t) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kt-manifest-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-    const write = (name, text) => fs.writeFileSync(path.join(dir, name), text);
+
+    function git(...args) {
+        return execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    }
+
     git('init', '-q');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+
     fs.mkdirSync(path.join(dir, 'scripts'));
-    write('injector.js', 'original\n');
-    write('kefinTweaks-plugin.js', 'plugin');
-    write('scripts/example.css', 'body {}');
-    write('pages.html', 'hello');
-    write('poster.jpg', 'not a script');
-    fs.copyFileSync(path.join(__dirname, '../.gitattributes'), path.join(dir, '.gitattributes'));
-    fs.copyFileSync(path.join(__dirname, '../kefinTweaks-revision.txt'), path.join(dir, 'kefinTweaks-revision.txt'));
+    fs.writeFileSync(path.join(dir, 'injector.js'), 'original\n');
+    fs.writeFileSync(path.join(dir, 'kefinTweaks-plugin.js'), 'plugin');
+    fs.writeFileSync(path.join(dir, 'scripts/example.css'), 'body {}');
+    fs.writeFileSync(path.join(dir, 'pages.html'), 'hello');
+    fs.writeFileSync(path.join(dir, 'poster.jpg'), 'image');
+
+    // Exercise the project's actual export-subst rule and revision placeholder.
+    for (const file of ['.gitattributes', marker]) {
+        fs.copyFileSync(path.resolve(__dirname, '..', file), path.join(dir, file));
+    }
+
     git('add', '.');
-    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'test fixture');
-    git('tag', 'v1.2.3');
-    return { dir, git, write };
+    git('commit', '--no-gpg-sign', '-qm', 'Test release');
+    git('tag', '--no-sign', tag);
+    return { dir, git, revision: git('rev-parse', 'HEAD') };
 }
 
-test('checkout uses committed bytes even when deployed files have changed', t => {
-    const { dir, git, write } = fixture(t);
-    write('injector.js', 'locally modified');
+function unpackRelease(t) {
+    const { dir, git, revision } = checkout(t);
+    const bundle = path.join(dir, 'bundle');
+    const output = path.join(dir, 'output');
+    const archive = path.join(dir, 'release.tar');
+    git('archive', '--format=tar', '--output', archive, 'HEAD');
+    fs.mkdirSync(bundle);
+    execFileSync('tar', ['xf', archive, '-C', bundle]);
+    return { dir, bundle, output, revision };
+}
+
+test('a checkout hashes committed runtime files even when local files have changed', t => {
+    const { dir, revision } = checkout(t);
+    fs.writeFileSync(path.join(dir, 'injector.js'), 'locally modified');
+
     const data = createManifest(dir);
-    assert.equal(data.revision, git('rev-parse', 'HEAD'));
-    assert.equal(data.tag, 'v1.2.3');
-    assert.deepEqual(Object.keys(data.files), ['injector.js', 'kefinTweaks-plugin.js', 'pages.html', 'scripts/example.css']);
-    assert.equal(data.files['injector.js'], createHash('sha256').update('original\n').digest('hex'));
-    assert.deepEqual(data, createManifest(dir, 'v1.2.3'));
+
+    assert.equal(data.revision, revision);
+    assert.equal(data.tag, tag);
+    assert.deepEqual(data, createManifest(dir, tag));
+    assert.deepEqual(Object.keys(data.files), [
+        'injector.js',
+        'kefinTweaks-plugin.js',
+        'pages.html',
+        'scripts/example.css'
+    ]);
+    const original = createHash('sha256').update('original\n').digest('hex');
+    assert.equal(data.files['injector.js'], original);
 });
 
-test('archive embeds its SHA and retains the original baseline after extraction', t => {
-    const { dir, git } = fixture(t);
-    const extracted = path.join(dir, 'unpacked');
-    fs.mkdirSync(extracted);
-    git('archive', '--format=tar', '--output=release.tar', 'HEAD');
-    execFileSync('tar', ['xf', path.join(dir, 'release.tar'), '-C', extracted]);
-    const sha = git('rev-parse', 'HEAD');
-    const marker = path.join(extracted, 'kefinTweaks-revision.txt');
-    assert.equal(fs.readFileSync(marker, 'utf8').trim(), sha);
-    prepare(dir, extracted);
-    fs.writeFileSync(path.join(extracted, 'injector.js'), 'local');
-    const out = path.join(dir, 'copy');
-    assert.equal(prepare(extracted, out), sha);
-    const metadata = JSON.parse(fs.readFileSync(path.join(out, 'kefinTweaks-manifest.json')));
-    assert.deepEqual(metadata, createManifest(dir));
-    fs.writeFileSync(marker, 'a'.repeat(40));
-    assert.throws(() => prepare(extracted, out), /does not match/);
+test('git archive embeds the full commit ID', t => {
+    const { bundle, revision } = unpackRelease(t);
+    assert.equal(fs.readFileSync(path.join(bundle, marker), 'utf8').trim(), revision);
+});
+
+test('an extracted bundle keeps its original checksums after local edits', t => {
+    const { dir, bundle, output, revision } = unpackRelease(t);
+    prepare(dir, bundle);
+    fs.writeFileSync(path.join(bundle, 'injector.js'), 'locally modified');
+
+    assert.equal(prepare(bundle, output), revision);
+    const copied = fs.readFileSync(path.join(output, manifest), 'utf8');
+    assert.deepEqual(JSON.parse(copied), createManifest(dir));
+});
+
+test('a bundle with a mismatched revision cannot be deployed', t => {
+    const { dir, bundle, output } = unpackRelease(t);
+    prepare(dir, bundle);
+    fs.writeFileSync(path.join(bundle, marker), 'a'.repeat(40));
+
+    assert.throws(() => prepare(bundle, output), /does not match/);
 });

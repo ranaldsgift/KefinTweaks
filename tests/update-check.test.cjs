@@ -1,233 +1,338 @@
-// Run with node --test tests/update-check.test.cjs. No network or Jellyfin instance required.
+// Run with node --test tests/update-check.test.cjs
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const test = require('node:test');
-const vm = require('node:vm');
-const { webcrypto, createHash } = require('node:crypto');
-const digest = data => createHash('sha256').update(data).digest('hex');
+const { describe, test } = require('node:test');
+const { fixture, revision, tag, cdn, urls, sha256 } = require('./helpers/update-check.cjs');
 
-const installer = fs.readFileSync(path.join(__dirname, '..', 'kefinTweaks-plugin.js'), 'utf8');
-const root = '/web/KefinTweaks/';
-const sha = '1234567890abcdef'.repeat(2) + '12345678';
-const cdn = 'https://cdn.jsdelivr.net/gh/ranaldsgift/KefinTweaks@';
-const repo = 'https://api.github.com/repos/ranaldsgift/KefinTweaks';
-const tag = 'v0.5.3';
+describe('Self-hosted update notifications', () => {
+    test('a saved notification cannot trigger another prompt after a manual upgrade', async t => {
+        const app = fixture(t);
+        app.config.updateState = { latestVersion: tag, dismissed: false };
 
-function harness({
-    marker = sha, status = 'identical', fail, source = root, resolved = source, base = sha,
-    installed = {}, reference, releaseDigest, graph = {}, main = 'ahead', noCrypto = false, oldTag
-} = {}) {
-    const originals = { 'injector.js': 'original', 'kefinTweaks-plugin.js': 'installer', 'scripts/test.css': 'body {}' };
-    const files = { ...originals, ...installed };
-    const manifest = reference || { schema: 1, revision: sha,
-        files: Object.fromEntries(Object.entries(originals).map(([name, data]) => [name, digest(data)])) };
-    if (oldTag) manifest.tag = oldTag;
-    const body = JSON.stringify(manifest);
-    const assets = releaseDigest ? [{ name: 'kefinTweaks-manifest.json',
-        digest: releaseDigest === true ? 'sha256:' + digest(body) : releaseDigest }] : [];
-    const config = { kefinTweaksRoot: source, kefinTweaksRootResolved: resolved };
-    const calls = [], prompts = [], writes = [];
-    const window = { KefinTweaksConfig: config };
-    const js = installer.replace('    // Initialize when DOM is ready', `
-        window.check = checkPinnedVersionUpdate;
-        showPinnedVersionUpdateToast = async (_, version) => prompts.push(version);
-        persistConfigFromUpdateCheck = async cfg => writes.push([cfg.updateState.latestVersion, cfg.updateState.dismissed].join('/'));
-        // Initialize when DOM is ready`);
-    vm.runInNewContext(js, {
-        window, URL, prompts, writes, TextDecoder, crypto: noCrypto ? undefined : webcrypto,
-        document: { baseURI: 'https://media.example/web/index.html', readyState: 'loading', addEventListener() {} },
-        console: { log() {}, warn() {} },
-        async fetch(input, options) {
-            const url = String(input);
-            calls.push({ url, options });
-            if (fail && url.includes(fail)) return { ok: false, status: 404 };
-            if (url.endsWith('kefinTweaks-revision.txt')) return { ok: true, text: async () => marker };
-            if (url.endsWith('kefinTweaks-manifest.json')) return new Response(body);
-            for (const [name, data] of Object.entries(files)) {
-                if (url.endsWith('/' + name)) return new Response(data);
-            }
-            if (oldTag && url === repo + '/releases/tags/' + oldTag) {
-                return { ok: true, json: async () => ({ tag_name: oldTag, assets }) };
-            }
-            if (url === repo + '/releases/latest') {
-                return { ok: true, json: async () => ({ tag_name: tag, assets: oldTag ? [] : assets }) };
-            }
-            if (url.startsWith(repo + '/compare/')) {
-                if (status === 'offline') throw new Error('network unavailable');
-                return { ok: true, json: async () => ({
-                    status: url.includes('...main?') ? main : status, base_commit: { sha: base }, ...graph
-                }) };
-            }
-            throw new Error('Unexpected request: ' + url);
-        }
+        await app.checkOnLogin();
+        assert.equal((await app.isUpdateAvailable()).available, false);
+        await app.showUpdateAvailablePrompt();
+
+        assert.deepEqual(app.prompts, []);
+        assert.deepEqual(app.saves, []);
     });
-    return { ...window.KefinTweaksInstaller, config, calls, prompts, writes, check: window.check };
-}
 
-for (const status of ['identical', 'behind', 'diverged', 'offline', 'unexpected', null]) {
-    test('no update for a release whose status is ' + status, async () => {
-        const h = harness({ status });
-        h.config.updateState = { latestVersion: tag, dismissed: false };
-        assert.equal((await h.isUpdateAvailable()).available, false);
-        assert.equal(h.calls[2].url, repo + '/compare/' + sha + '...' + tag + '?per_page=1');
-        await h.check();
-        await h.showUpdateAvailablePrompt(h.config, tag);
-        assert.deepEqual(h.prompts, []);
-        assert.deepEqual(h.writes, []);
+    test('a matching version stays quiet on the first check with no saved state', async t => {
+        const app = fixture(t);
+
+        await app.checkOnLogin();
+        assert.deepEqual(app.prompts, []);
+        assert.deepEqual(app.saves, []);
+        assert.equal((await app.isUpdateAvailable()).available, false);
     });
-}
 
-test('only a newer release prompts, dismissal hides the toast but not the badge', async () => {
-    const h = harness({ source: '/web/KefinTweaks', marker: sha.toUpperCase() + '\n', status: 'ahead' });
-    await h.check();
-    assert.equal(h.calls[0].url, 'https://media.example/web/KefinTweaks/kefinTweaks-revision.txt');
-    assert.equal(h.calls[0].options.cache, 'no-cache');
-    assert.equal(h.calls[2].url, repo + '/compare/' + sha + '...' + tag + '?per_page=1');
-    assert.equal(h.calls.filter(c => c.url.endsWith('manifest.json')).length, 1);
-    assert.deepEqual(h.prompts, [tag]);
-    assert.deepEqual(h.writes, [tag + '/false']);
-    assert.equal(h.getInstalledVersionLabel(), 'Custom (1234567)');
-    h.config.updateState.dismissed = true;
-    await h.check();
-    assert.equal(h.calls.filter(c => c.url.endsWith('manifest.json')).length, 1, 'no second scan on dismissal');
-    assert.deepEqual(h.prompts, [tag]);
-    assert.equal((await h.isUpdateAvailable()).available, true);
-    await h.showUpdateAvailablePrompt(h.config, tag);
-    assert.deepEqual(h.prompts, [tag, tag]);
+    test('a matching installation skips file verification on login', async t => {
+        const app = fixture(t);
+        await app.checkOnLogin();
+
+        assert.deepEqual(app.requestedUrls(), [urls.marker, urls.latest, urls.compare()]);
+    });
+
+    test('dismissal suppresses automatic prompts but leaves a real update accessible', async t => {
+        const app = fixture(t, { status: 'ahead' });
+        await app.checkOnLogin();
+        assert.equal(app.prompts[0].message, `KefinTweaks ${tag} is available!`);
+        assert.equal(app.getInstalledVersionLabel(), 'Custom (1234567)');
+
+        await app.prompts[0].buttons.Dismiss();
+        await app.checkOnLogin();
+
+        assert.deepEqual(app.saves, [
+            { latestVersion: tag, dismissed: false },
+            { latestVersion: tag, dismissed: true }
+        ]);
+        assert.equal(app.prompts.length, 1);
+        const scans = app.requestedUrls().filter(url => url === urls.manifest);
+        assert.equal(scans.length, 1);
+        assert.equal((await app.isUpdateAvailable()).available, true);
+
+        await app.showUpdateAvailablePrompt();
+        assert.equal(app.prompts.length, 2);
+    });
+
+    test('reviewing a release preserves the custom source', async t => {
+        const app = fixture(t, { status: 'ahead' });
+        const originalRoot = app.config.kefinTweaksRoot;
+        const notes = `https://github.com/ranaldsgift/KefinTweaks/releases/tag/${tag}`;
+
+        await app.showUpdateAvailablePrompt();
+        await app.prompts[0].buttons['Review release']();
+
+        assert.equal(app.config.kefinTweaksRoot, originalRoot);
+        assert.equal(app.config.kefinTweaksRootResolved, originalRoot);
+        assert.deepEqual(app.opened, [notes]);
+    });
+
+    test('the version label is specific to the verified source', async t => {
+        const app = fixture(t, { source: '/web/KefinTweaks' });
+        app.replies[urls.marker] = revision.toUpperCase() + '\n';
+
+        assert.equal(app.getInstalledVersionLabel(), 'Custom');
+        await app.checkOnLogin();
+        assert.equal(app.requests[0].cache, 'no-cache');
+        assert.equal(app.getInstalledVersionLabel(), 'Custom (v0.5.3)');
+        assert.equal(app.getInstalledVersionLabel({ kefinTweaksRoot: '/another/' }), 'Custom');
+    });
 });
 
-test('only a confirmed matching commit can label a custom install with the release tag', async () => {
-    const current = harness();
-    assert.equal(current.getInstalledVersionLabel(), 'Custom');
-    await current.check();
-    assert.equal(current.getInstalledVersionLabel(), 'Custom (v0.5.3)');
-    assert.equal(current.getInstalledVersionLabel({ kefinTweaksRoot: '/another/' }), 'Custom');
-    const mismatch = harness({ status: 'ahead', base: 'b'.repeat(40) });
-    assert.equal((await mismatch.isUpdateAvailable()).available, false);
-    assert.equal(mismatch.getInstalledVersionLabel(), 'Custom');
-});
+describe('Git history', () => {
+    test('a divergent fork can have both local edits and a pending release', async t => {
+        const app = fixture(t, { status: 'diverged' });
+        Object.assign(app.comparison, {
+            ahead_by: 2,
+            behind_by: 3,
+            merge_base_commit: { sha: 'c'.repeat(40) }
+        });
 
-test('unversioned roots and non-revision responses do not send data to GitHub', async () => {
-    for (const marker of ['', '$Format:%H$', 'abc1234', '<html>login</html>', 'v0.5.2', sha + '/other']) {
-        const h = harness({ marker, status: 'ahead', source: 'https://static.example/kt/' });
-        await h.check();
-        assert.deepEqual(h.calls.map(c => c.url), ['https://static.example/kt/kefinTweaks-revision.txt']);
-        assert.deepEqual(h.prompts, []);
-        assert.equal(h.config.updateState, undefined);
-    }
-});
+        const result = await app.isUpdateAvailable();
+        assert.equal(result.status, 'Locally modified');
+        assert.equal(result.available, true);
+        await app.checkOnLogin();
+        assert.equal(app.prompts.length, 1);
+    });
 
-test('unavailable revision, release or comparison never becomes an update', async () => {
-    for (const fail of ['revision.txt', 'releases/latest', '/compare/']) {
-        const h = harness({ fail, status: 'ahead' });
-        assert.equal((await h.isUpdateAvailable()).available, false);
-        await h.check();
-        assert.deepEqual(h.prompts, []);
-        assert.deepEqual(h.writes, []);
-    }
-});
+    test('a development build that already contains the release stays quiet', async t => {
+        const app = fixture(t, { status: 'behind' });
+        const result = await app.isUpdateAvailable();
 
-test('use official pins or the resolved commit, never the current branch tip', async () => {
-    for (const ref of ['v0.5', 'v0.5.0.1', 'v0.5.2', sha, 'main', 'experimental']) {
-        const h = harness({ source: cdn + ref + '/', resolved: cdn + sha + '/', status: 'ahead' });
-        assert.equal((await h.isUpdateAvailable()).available, true);
-        const base = ref.startsWith('v') ? ref : sha;
-        assert.deepEqual(h.calls.map(c => c.url),
-            [repo + '/releases/latest', repo + '/compare/' + base + '...' + tag + '?per_page=1']);
-    }
-    const current = harness({ source: cdn + tag + '/' });
-    assert.equal((await current.isUpdateAvailable()).available, false);
-    assert.equal(current.calls.length, 1);
-    for (const source of ['', cdn + 'latest/', cdn + 'main/']) {
-        const h = harness({ source });
-        assert.equal((await h.isUpdateAvailable()).available, false);
-        assert.equal(h.calls.length, 0);
-    }
-});
+        assert.equal(result.status, 'Up to date');
+        assert.equal(result.available, false);
+        await app.checkOnLogin();
+        assert.deepEqual(app.prompts, []);
+    });
 
-test('settings hashes the runtime files and verifies the published manifest digest', async () => {
-    const h = harness({ releaseDigest: true });
-    const result = await h.isUpdateAvailable();
-    assert.equal(result.status, 'Up to date');
-    assert.equal(result.verification.published, true);
-    assert.equal(result.verification.count, 3);
-    assert.equal(h.calls.filter(c => c.url.endsWith('.js') || c.url.endsWith('.css')).length, 3);
-    const invalid = harness({ releaseDigest: 'sha256:' + '0'.repeat(64) });
-    assert.equal((await invalid.isUpdateAvailable()).status, 'Unable to verify');
-    assert.equal(invalid.calls.some(c => c.url.endsWith('.js')), false);
-});
+    test('a commit ahead of both main and the release is a local change', async t => {
+        const app = fixture(t, { status: 'behind' });
+        app.replies[urls.compare(revision, 'main')].status = 'behind';
 
-test('compare an older installation to its own published checksums', async () => {
-    const h = harness({ status: 'ahead', oldTag: 'v0.5.2', releaseDigest: true });
-    const result = await h.isUpdateAvailable();
-    assert.equal(result.status, 'Update available');
-    assert.equal(result.verification.published, true);
-    assert.ok(h.calls.some(c => c.url === repo + '/releases/tags/v0.5.2'));
-});
-
-test('changed or missing assets are reported without inferring an update', async () => {
-    for (const opts of [{ installed: { 'injector.js': 'edited' } }, { fail: '/injector.js' }]) {
-        const result = await harness(opts).isUpdateAvailable();
+        const result = await app.isUpdateAvailable();
         assert.equal(result.status, 'Locally modified');
         assert.equal(result.available, false);
-        assert.deepEqual([...result.verification.changed], ['injector.js']);
+    });
+
+    for (const ref of ['v0.5', 'v0.5.0.1', 'v0.5.2', revision, 'main', 'experimental']) {
+        test(`jsDelivr @${ref} compares the pinned version or resolved commit`, async t => {
+            const app = fixture(t, {
+                source: `${cdn}${ref}/`,
+                resolved: `${cdn}${revision}/`,
+                status: 'ahead'
+            });
+            const installed = ref.startsWith('v') ? ref : revision;
+            const compare = urls.compare(installed);
+            app.replies[compare] = app.comparison;
+
+            assert.equal((await app.isUpdateAvailable()).available, true);
+            assert.deepEqual(app.requestedUrls(), [urls.latest, compare]);
+        });
+    }
+
+    test('a matching jsDelivr tag needs only the latest release', async t => {
+        const app = fixture(t, { source: `${cdn}${tag}/` });
+
+        assert.equal((await app.isUpdateAvailable()).available, false);
+        assert.deepEqual(app.requestedUrls(), [urls.latest]);
+    });
+
+    for (const source of ['', cdn + 'latest/', cdn + 'main/']) {
+        test(`skips unresolved source ${source || '(empty)'}`, async t => {
+            const app = fixture(t, { source });
+            assert.equal((await app.isUpdateAvailable()).available, false);
+            assert.deepEqual(app.requests, []);
+        });
     }
 });
 
-test('a divergent fork shows both local edits and an upstream release', async () => {
-    const h = harness({ status: 'diverged', graph: { ahead_by: 2, behind_by: 3, merge_base_commit: { sha: 'c'.repeat(40) } } });
-    const result = await h.isUpdateAvailable();
-    assert.equal(result.status, 'Locally modified');
-    assert.equal(result.available, true);
-    await h.check();
-    assert.deepEqual(h.prompts, [tag]);
-});
+describe('Unverified installations', () => {
+    const invalidMarkers = [
+        '',
+        '$Format:%H$',
+        'abc1234',
+        '<html>login</html>',
+        'v0.5.2',
+        revision + '/other'
+    ];
 
-test('local edits cannot hide an upgrade, and an upstream development build is not a fork', async () => {
-    const edited = await harness({ status: 'ahead', installed: { 'scripts/test.css': 'custom' } }).isUpdateAvailable();
-    assert.equal(edited.available, true);
-    assert.equal(edited.status, 'Locally modified');
-    assert.equal((await harness({ status: 'ahead' }).isUpdateAvailable()).status, 'Update available');
-    assert.equal((await harness({ status: 'behind' }).isUpdateAvailable()).status, 'Up to date');
-    assert.equal((await harness({ status: 'behind', main: 'behind' }).isUpdateAvailable()).status, 'Locally modified');
-});
+    for (const marker of invalidMarkers) {
+        test(`invalid revision "${marker}" never reaches GitHub`, async t => {
+            const source = 'https://static.example/kt/';
+            const app = fixture(t, { source });
+            const url = source + 'kefinTweaks-revision.txt';
+            app.replies[url] = marker;
 
-test('no trust in missing, unbound or unsafe manifests', async () => {
-    const required = { 'injector.js': digest('a'), 'kefinTweaks-plugin.js': digest('b') };
-    for (const opts of [
-        { noCrypto: true }, { fail: 'manifest.json' }, { reference: {} },
-        { reference: { schema: 1, revision: 'a'.repeat(40), files: required } },
-        ...['../x.js', '//other.example/x.js', 'scripts/../x.js', 'scripts/%2e%2e/x.js', 'config/secret.js', 'private.xml']
-            .map(name => ({ reference: { schema: 1, revision: sha, files: { ...required, [name]: digest('a') } } }))
-    ]) {
-        const h = harness(opts);
-        assert.equal((await h.isUpdateAvailable()).status, 'Unable to verify');
-        assert.equal(h.calls.some(c => c.url.endsWith('.js')), false);
+            await app.checkOnLogin();
+            assert.deepEqual(app.requestedUrls(), [url]);
+            assert.equal(app.config.updateState, undefined);
+            assert.deepEqual(app.prompts, []);
+        });
+    }
+
+    const incompleteFork = { status: 'diverged', base_commit: { sha: revision } };
+    const wrongBase = { status: 'ahead', base_commit: { sha: 'b'.repeat(40) } };
+    const failures = [
+        ['missing revision', urls.marker, new Response(null, { status: 404 })],
+        ['rate-limited release', urls.latest, new Response(null, { status: 403 })],
+        ['failed comparison', urls.compare(), new Response(null, { status: 503 })],
+        ['offline comparison', urls.compare(), new Error('Offline')],
+        ['unknown comparison', urls.compare(), { status: 'unexpected' }],
+        ['empty comparison', urls.compare(), null],
+        ['incomplete divergence', urls.compare(), incompleteFork],
+        ['wrong base commit', urls.compare(), wrongBase],
+        ['missing manifest', urls.manifest, new Response(null, { status: 404 })]
+    ];
+
+    for (const [name, url, reply] of failures) {
+        test(`${name} leaves the badge hidden and notification state unchanged`, async t => {
+            const app = fixture(t, { status: 'ahead' });
+            app.replies[url] = reply;
+            app.config.updateState = { latestVersion: 'v0.5.2', dismissed: false };
+
+            const result = await app.isUpdateAvailable();
+            assert.equal(result.status, 'Unable to verify');
+            assert.equal(result.available, false);
+            await app.checkOnLogin();
+            await app.showUpdateAvailablePrompt();
+            assert.deepEqual(app.prompts, []);
+            assert.deepEqual(app.saves, []);
+            assert.deepEqual(app.config.updateState, { latestVersion: 'v0.5.2', dismissed: false });
+        });
     }
 });
 
-test('the settings label and badge show local edits and pending upstream changes together', async () => {
-    const h = harness({ status: 'ahead', installed: { 'injector.js': 'edited' } });
-    const label = {};
-    const badge = {
-        dataset: {}, isConnected: true, hidden: true, addEventListener() {},
-        classList: { add() {} }, parentElement: { querySelector: () => label }
-    };
-    await h.wireUpdateAvailableBadge(badge);
-    assert.match(label.textContent, /Locally modified/);
-    assert.match(label.title, /injector\.js/);
-    assert.equal(badge.hidden, false);
-    assert.equal(badge.textContent, 'Update available');
-});
+describe('Release checksums', () => {
+    function publishedManifest(manifest) {
+        return {
+            name: 'kefinTweaks-manifest.json',
+            digest: 'sha256:' + sha256(JSON.stringify(manifest))
+        };
+    }
 
-test('a login check for a matching revision skips file reads, and an unknown revision stays quiet', async () => {
-    const current = harness();
-    await current.check();
-    assert.equal(current.calls.length, 3);
-    const unknown = harness({ status: 'ahead', fail: 'manifest.json' });
-    await unknown.check();
-    assert.equal((await unknown.isUpdateAvailable()).status, 'Unable to verify');
-    assert.deepEqual(unknown.prompts, []);
-    assert.deepEqual(unknown.writes, []);
+    test('settings verify the published digest and all listed files', async t => {
+        const app = fixture(t);
+        app.replies[urls.latest].assets = [publishedManifest(app.manifest)];
+
+        const result = await app.isUpdateAvailable();
+
+        assert.equal(result.status, 'Up to date');
+        assert.equal(result.verification.published, true);
+        assert.equal(result.verification.count, 3);
+        const fetched = app.requestedUrls();
+        for (const asset of [urls.plugin, urls.injector, urls.style]) {
+            assert.ok(fetched.includes(asset), asset);
+        }
+    });
+
+    test('an older installation uses its own release digest', async t => {
+        const app = fixture(t, { status: 'ahead' });
+        const installed = 'v0.5.2';
+        app.manifest.tag = installed;
+        app.replies[urls.release(installed)] = {
+            tag_name: installed,
+            assets: [publishedManifest(app.manifest)]
+        };
+
+        const result = await app.isUpdateAvailable();
+        assert.equal(result.status, 'Update available');
+        assert.equal(result.verification.published, true);
+    });
+
+    const localChanges = [
+        ['edited', 'custom'],
+        ['missing', new Response(null, { status: 404 })]
+    ];
+
+    for (const [change, reply] of localChanges) {
+        test(`${change} files alone do not imply a newer release`, async t => {
+            const app = fixture(t);
+            app.replies[urls.injector] = reply;
+
+            const result = await app.isUpdateAvailable();
+            assert.equal(result.status, 'Locally modified');
+            assert.equal(result.available, false);
+            assert.deepEqual([...result.verification.changed], ['injector.js']);
+        });
+    }
+
+    test('a temporary server error is inconclusive', async t => {
+        const app = fixture(t);
+        app.replies[urls.injector] = new Response(null, { status: 503 });
+
+        assert.equal((await app.isUpdateAvailable()).status, 'Unable to verify');
+    });
+
+    test('the settings label can show local edits alongside an update badge', async t => {
+        const app = fixture(t, { status: 'ahead' });
+        app.replies[urls.injector] = 'edited';
+        const label = {};
+        const badge = {
+            dataset: {},
+            isConnected: true,
+            hidden: true,
+            addEventListener() {},
+            classList: { add() {} },
+            parentElement: { querySelector: () => label }
+        };
+
+        await app.wireUpdateAvailableBadge(badge);
+
+        assert.match(label.textContent, /Locally modified/);
+        assert.match(label.title, /injector\.js/);
+        assert.equal(badge.hidden, false);
+        assert.equal(badge.textContent, 'Update available');
+    });
+
+    async function assertRejectedBeforeScan(app) {
+        const result = await app.isUpdateAvailable();
+        assert.equal(result.status, 'Unable to verify');
+        assert.equal(result.available, false);
+        assert.deepEqual(app.requestedUrls(), [
+            urls.marker,
+            urls.latest,
+            urls.compare(),
+            urls.manifest
+        ]);
+    }
+
+    test('a manifest changed after publication fails before any assets load', async t => {
+        const app = fixture(t);
+        app.replies[urls.latest].assets = [publishedManifest(app.manifest)];
+        app.manifest.files['injector.js'] = sha256('tampered');
+        await assertRejectedBeforeScan(app);
+    });
+
+    test('Web Crypto is required to verify checksums', async t => {
+        await assertRejectedBeforeScan(fixture(t, { crypto: null }));
+    });
+
+    test('an incomplete manifest is rejected', async t => {
+        const app = fixture(t);
+        delete app.manifest.files['kefinTweaks-plugin.js'];
+        await assertRejectedBeforeScan(app);
+    });
+
+    test('a manifest for another revision is rejected', async t => {
+        const app = fixture(t);
+        app.manifest.revision = 'a'.repeat(40);
+        await assertRejectedBeforeScan(app);
+    });
+
+    const invalidPaths = [
+        '../x.js',
+        '//other.example/x.js',
+        'scripts/../x.js',
+        'scripts/%2e%2e/x.js',
+        'config/secret.js',
+        'private.xml'
+    ];
+
+    for (const path of invalidPaths) {
+        test(`rejects ${path} before requesting any asset`, async t => {
+            const app = fixture(t);
+            app.manifest.files[path] = sha256('unexpected');
+            await assertRejectedBeforeScan(app);
+        });
+    }
 });
