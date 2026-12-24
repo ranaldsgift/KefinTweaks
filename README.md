@@ -120,6 +120,16 @@ If you are hosting the script yourself, replace the `https://cdn.jsdelivr.net/gh
 
 &nbsp;
 
+### Update checks for self-hosted files
+
+Serve `kefinTweaks-revision.txt` alongside `injector.js` at your configured asset root. It should contain the full Git commit ID of the files you deployed. A local `git archive` of a commit or tag fills in this file automatically. For a deployment from a checkout, write the revision to the deployed directory each time you copy the assets.
+
+```sh
+git rev-parse HEAD > /path/to/deployed/KefinTweaks/kefinTweaks-revision.txt
+```
+
+The installer compares this revision with the latest release on GitHub. Only a release ahead of the installed revision triggers an update. If the file is missing, still contains the archive placeholder or cannot be read, the check skips the notification. Cross-origin hosts must allow the browser to read the file. Only publish a revision you are willing to share with GitHub.
+
 ## Configuration
 
 KefinTweaks includes a comprehensive configuration interface accessible to administrators. The configuration UI allows you to customize all aspects of KefinTweaks without editing code files.
