@@ -120,6 +120,31 @@ If you are hosting the script yourself, replace the `https://cdn.jsdelivr.net/gh
 
 &nbsp;
 
+### Update checks for self-hosted files
+
+Use the **KefinTweaks-self-hosted.zip** asset on releases that provide it. Extract its `KefinTweaks/` directory to your asset root. Keep `kefinTweaks-revision.txt` and `kefinTweaks-manifest.json` beside `injector.js`. The bundle includes both files, so no manual version edits are needed.
+
+For a Git deployment, run this command from the checkout when copying the runtime files. The release workflow uses Node.js 26.
+
+```sh
+node tools/release-manifest.cjs /path/to/deployed/KefinTweaks
+```
+
+The command reads the commit ID and hashes the committed JavaScript, CSS and HTML files. It ignores uncommitted edits when building the reference. To prepare checksums for an older release from a checkout containing that tag, pass the tag as a second argument. Running the same command from an extracted self-hosted bundle copies its embedded reference without rehashing the extracted files.
+
+GitHub's generic **Source code** archives can include the Git revision through `export-subst` but do not include generated release assets. Copy the matching release's manifest alongside the marker or use the self-hosted bundle. Keep both files in sync with each deployment.
+
+When an admin opens settings, the browser compares the installed revision to GitHub Latest and checks the listed files with SHA-256. A matching release asset digest also verifies the manifest when published. For older releases and development checkouts the reference comes from the local Git tree. This detects differences from the supplied baseline. It assumes the checker and any local baseline are trustworthy. Extra files such as custom themes, images and user settings are outside the manifest.
+
+- **Up to date** means the installed revision includes the release and the checked assets match.
+- **Update available** means the upstream release contains newer commits.
+- **Locally modified** identifies changed or missing files, or work on a fork. An update badge can appear alongside this status. Review the release and preserve your edits when upgrading.
+- **Unable to verify** means required metadata, network access or the browser's Web Crypto API is unavailable. Use HTTPS or localhost and allow CORS reads for assets hosted on a different origin.
+
+Hover over the version label for the file count and any changed paths. The startup notification skips the full file scan unless it would offer an update. Only the revision and public refs go to GitHub, never the installation URL or Jellyfin credentials. Self-hosted updates open release notes and keep the configured source.
+
+The release workflow builds and tests the bundle on release publication. A manual run creates a downloadable test artifact without publishing anything to a release.
+
 ## Configuration
 
 KefinTweaks includes a comprehensive configuration interface accessible to administrators. The configuration UI allows you to customize all aspects of KefinTweaks without editing code files.

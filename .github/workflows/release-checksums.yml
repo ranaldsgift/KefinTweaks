@@ -1,0 +1,56 @@
+name: KefinTweaks release checksums
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - name: Run regression tests
+        run: node --test tests/*.test.cjs
+      - name: Package the checked-out commit
+        run: |
+          mkdir -p dist/KefinTweaks
+          git archive HEAD -- . ':(exclude).github' ':(exclude)tests' ':(exclude)pages/videos' | tar -x -C dist/KefinTweaks
+          test "$(cat dist/KefinTweaks/kefinTweaks-revision.txt)" = "$GITHUB_SHA"
+          node tools/release-manifest.cjs dist/KefinTweaks
+          cd dist
+          cp KefinTweaks/kefinTweaks-manifest.json .
+          zip -qr KefinTweaks-self-hosted.zip KefinTweaks
+          unzip -tq KefinTweaks-self-hosted.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            dist/kefinTweaks-manifest.json
+            dist/KefinTweaks-self-hosted.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - name: Attach checksums and self-hosted bundle to this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" kefinTweaks-manifest.json KefinTweaks-self-hosted.zip --repo "$GITHUB_REPOSITORY"
